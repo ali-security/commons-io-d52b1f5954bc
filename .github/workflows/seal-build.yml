@@ -1,0 +1,99 @@
+name: seal-build
+
+# commons-io 2.4 has no upstream GitHub Actions CI. This workflow reproduces the
+# release build: Maven 3.3.9 running on JDK 8, with commons-parent's own
+# `java-1.6` profile forking javac and the surefire test JVM from a real JDK 6
+# (the release was built with JDK 1.6.0_31, source/target 1.6).
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Surefire -Dtest selector; empty runs the full suite"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      # actions/setup-java no longer serves Java 6, so fetch Azul Zulu 6 directly.
+      - name: Cache JDK 6
+        id: jdk6-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/zulu6.22.0.3-jdk6.0.119-linux_x64
+          key: ${{ runner.os }}-${{ runner.arch }}-zulu6.22.0.3-jdk6.0.119
+
+      - name: Install JDK 6 (compile + test JVM)
+        if: steps.jdk6-cache.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL https://cdn.azul.com/zulu/bin/zulu6.22.0.3-jdk6.0.119-linux_x64.tar.gz | tar xz -C ~
+
+      - name: Set up JDK 8 (Maven runtime)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '8'
+          cache: maven
+
+      - name: Cache Maven 3.3.9
+        id: mvn-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/apache-maven-3.3.9
+          key: ${{ runner.os }}-${{ runner.arch }}-apache-maven-3.3.9
+
+      - name: Install Maven 3.3.9
+        if: steps.mvn-cache.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL https://archive.apache.org/dist/maven/maven-3/3.3.9/binaries/apache-maven-3.3.9-bin.tar.gz | tar xz -C ~
+
+      - name: Build and test
+        run: |
+          export JAVA_1_6_HOME=~/zulu6.22.0.3-jdk6.0.119-linux_x64
+          export PATH=~/apache-maven-3.3.9/bin:$PATH
+          mvn -v
+          "$JAVA_1_6_HOME/bin/java" -version
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            mvn -B -Pjava-1.6 -DJAVA_1_6_HOME="$JAVA_1_6_HOME" -DbuildNumber.skip=true \
+              -Dtest="${{ inputs.test-filter }}" -DfailIfNoTests=false \
+              clean package jar:test-jar
+          else
+            mvn -B -Pjava-1.6 -DJAVA_1_6_HOME="$JAVA_1_6_HOME" -DbuildNumber.skip=true \
+              clean package jar:test-jar
+          fi
+
+      - name: Test report (summary and skipped tests with reasons)
+        if: always()
+        run: |
+          python3 - <<'EOF'
+          import glob, xml.etree.ElementTree as ET
+          tot = fail = err = skip = 0
+          skipped = []
+          for f in sorted(glob.glob('target/surefire-reports/TEST-*.xml')):
+              r = ET.parse(f).getroot()
+              tot += int(r.get('tests', 0)); fail += int(r.get('failures', 0))
+              err += int(r.get('errors', 0)); skip += int(r.get('skipped', 0))
+              for tc in r.iter('testcase'):
+                  s = tc.find('skipped')
+                  if s is not None:
+                      reason = s.get('message') or (s.text or '').strip() or '@Ignore annotation in source (no message)'
+                      skipped.append('%s.%s: %s' % (tc.get('classname'), tc.get('name'), reason))
+          print('SKIPPED TESTS (%d):' % len(skipped))
+          for s in skipped:
+              print('  SKIPPED ' + s)
+          print('SUREFIRE TOTAL: tests=%d passed=%d failures=%d errors=%d skipped=%d'
+                % (tot, tot - fail - err - skip, fail, err, skip))
+          EOF
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: commons-io-jars
+          path: |
+            target/commons-io-2.4.jar
+            target/commons-io-2.4-tests.jar
+          if-no-files-found: error
